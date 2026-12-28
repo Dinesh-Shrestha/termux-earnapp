@@ -50,6 +50,15 @@ t_has() {
   esac
 }
 
+t_not_has() {
+  local name=$1 needle=$2 hay=$3
+  case "$hay" in
+    *"$needle"*)
+      fail=$((fail + 1)); printf 'FAIL  %s (unexpected %s)\n' "$name" "$needle" >&2 ;;
+    *) pass=$((pass + 1)); printf 'PASS  %s\n' "$name" ;;
+  esac
+}
+
 plan_of() {
   printf '%s\n' "$1" | sed -n 's/^.*\[INFO\] Setup plan: //p' | head -n 1
 }
@@ -219,7 +228,7 @@ _wd_o=$( { is_termux() { return 0; }
   HOME="$_wd_h" PATH="$MOCKDIR43:/usr/bin:/bin" menu
 } <<< "7" 2>&1 )
 rm -rf "$MOCKDIR43" "$_wd_h"
-t_has "menu exposes speedtest-go option" "7) speedtest-go (install CLI)" "$_wd_o"
+t_has "menu exposes speedtest-go option" "7. speedtest-go cli" "$_wd_o"
 t_eq "menu option 7 dispatches speedtest-go" "base speedtest-go" "$(plan_of "$_wd_o")"
 
 reset_state
@@ -230,7 +239,7 @@ _wd_o=$( { is_termux() { return 0; }
   HOME="$_wd_h" PATH="$MOCKDIR44:/usr/bin:/bin" menu
 } <<< "8" 2>&1 )
 rm -rf "$MOCKDIR44" "$_wd_h"
-t_has "menu exposes recovery option" "8) Auto-recovery job" "$_wd_o"
+t_has "menu exposes recovery option" "8. Scheduled recovery job" "$_wd_o"
 t_eq "menu option 8 dispatches recovery" "base boot recovery" "$(plan_of "$_wd_o")"
 
 reset_state
@@ -307,6 +316,75 @@ _upd_i=$(printf '%s\n' "$_wd_o" | grep -n 'pkg update -y' | head -n 1 | cut -d: 
 t_eq "base dispatch installs repair hooks before package work" "yes" \
   "$([ -n "$_apt_i" ] && [ -n "$_upd_i" ] && [ "$_apt_i" -lt "$_upd_i" ] && echo yes)"
 rm -rf "$MOCKDIR38" "$_wd_h"
+
+# --- Menu UI ---------------------------------------------------------------
+_wd_hdr_file="$(mktemp)"
+print_menu_header >"$_wd_hdr_file" 2>/dev/null
+_wd_hdr=$(cat "$_wd_hdr_file")
+t_has "menu header shows the title" "Termux EarnApp Setup" "$_wd_hdr"
+for _wd_field in Hostname Platform Architecture "CPU Cores" "Total RAM" \
+  "Available RAM" "Total Storage" "Free Storage" "Local IP"; do
+  t_has "menu header shows $_wd_field" "$_wd_field:" "$_wd_hdr"
+done
+t_not_has "menu header omits the user line" "User:" "$_wd_hdr"
+t_has "menu header labels 1024-based sizes as GiB" "GiB" "$_wd_hdr"
+t_not_has "menu header does not mislabel GiB as GB" "GB" "$_wd_hdr"
+t_has "menu header divides the banner with a rule" \
+  "------------------------------------------" "$_wd_hdr"
+t_has "menu header leaves a gap below architecture" $'\n\nCPU Cores:' \
+  "$_wd_hdr"
+t_eq "menu header leaves gaps below architecture and above the options" "2" \
+  "$(grep -c '^$' "$_wd_hdr_file")"
+rm -f "$_wd_hdr_file"
+
+_wd_clear=$(menu_clear_sequence | od -An -tx1 | tr -d ' \n')
+t_eq "menu clear keeps scrollback history" "1b5b481b5b324a" "$_wd_clear"
+
+_wd_clear_on=$( (DRY_RUN=0; EARNAPP_UI_STDOUT_TTY=1; clear_screen) \
+  | od -An -tx1 | tr -d ' \n')
+t_eq "clear_screen redraws when attached to a terminal" "1b5b481b5b324a" \
+  "$_wd_clear_on"
+_wd_clear_off=$( (DRY_RUN=1; EARNAPP_UI_STDOUT_TTY=1; clear_screen) \
+  | od -An -tx1 | tr -d ' \n')
+t_eq "clear_screen stays quiet in dry-run" "" "$_wd_clear_off"
+_wd_clear_off=$( (DRY_RUN=0; EARNAPP_UI_STDOUT_TTY=0; clear_screen) \
+  | od -An -tx1 | tr -d ' \n')
+t_eq "clear_screen stays quiet when output is redirected" "" "$_wd_clear_off"
+
+_wd_menu_out=$( { DRY_RUN=1; is_termux() { return 0; }
+  menu <<< "0"
+} 2>&1 )
+for _wd_label in \
+  '1. Update / upgrade + APT hooks' \
+  '2. Termux services + boot' \
+  '3. OpenSSH server' \
+  '4. Cloudflared' \
+  '5. udocker' \
+  '6. EarnApp install / repair (1, 2, 5)' \
+  '7. speedtest-go cli' \
+  '8. Scheduled recovery job' \
+  '9. Install / repair all (1-8)' \
+  '0. Quit'; do
+  _wd_label_found=0
+  while IFS= read -r _wd_line; do
+    [ "$_wd_line" = "$_wd_label" ] && _wd_label_found=1
+  done <<< "$_wd_menu_out"
+  t_eq "menu option line: $_wd_label" "1" "$_wd_label_found"
+done
+t_has "menu leaves a gap above the options" \
+  $'------------------------------------------\n\n1. Update' "$_wd_menu_out"
+t_has "menu leaves a gap before the prompt" \
+  $'\n\nSelect an option (0-9)' "$_wd_menu_out"
+
+reset_state
+_wd_h="$(mktemp -d)"
+_wd_m="$(mktemp -d)"
+_wd_o=$( { DRY_RUN=0; EARNAPP_UI_STDOUT_TTY=1; is_termux() { return 0; }
+  HOME="$_wd_h" PATH="$_wd_m:/usr/bin:/bin" menu
+} <<< "0" 2>&1 )
+rm -rf "$_wd_h" "$_wd_m"
+t_has "menu clears the screen before each redraw" \
+  $'\033[H\033[2JTermux EarnApp Setup' "$_wd_o"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

@@ -198,5 +198,36 @@ t_ok "list_contains present" list_contains base base boot sshd
 t_not_ok "list_contains absent" list_contains udocker base boot sshd
 t_not_ok "list_contains empty"  list_contains base
 
+# CPU reporting should reflect total CPUs rather than cpuset affinity
+_tl_mock="$(mktemp -d)"
+cat > "$_tl_mock/nproc" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+  --all) printf '8\n' ;;
+  *)     printf '3\n' ;;
+esac
+EOF
+chmod +x "$_tl_mock/nproc"
+t_eq "ui_cpu_cores uses total CPUs from nproc --all" "8" \
+  "$(PATH="$_tl_mock:/usr/bin:/bin" ui_cpu_cores)"
+rm -f "$_tl_mock/nproc"
+
+cat > "$_tl_mock/nproc" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x "$_tl_mock/nproc"
+mkdir -p "$_tl_mock/sysfs"
+printf '0-7\n' > "$_tl_mock/sysfs/possible"
+t_eq "ui_cpu_cores falls back to sysfs possible" "8" \
+  "$(PATH="$_tl_mock:/usr/bin:/bin" EARNAPP_CPU_SYSFS="$_tl_mock/sysfs" ui_cpu_cores)"
+printf '0-3\n' > "$_tl_mock/sysfs/possible"
+t_eq "ui_cpu_cores parses sysfs ranges" "4" \
+  "$(PATH="$_tl_mock:/usr/bin:/bin" EARNAPP_CPU_SYSFS="$_tl_mock/sysfs" ui_cpu_cores)"
+printf '0-1,4-5\n' > "$_tl_mock/sysfs/possible"
+t_eq "ui_cpu_cores parses sysfs CPU lists" "4" \
+  "$(PATH="$_tl_mock:/usr/bin:/bin" EARNAPP_CPU_SYSFS="$_tl_mock/sysfs" ui_cpu_cores)"
+rm -rf "$_tl_mock"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

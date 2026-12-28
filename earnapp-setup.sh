@@ -16,6 +16,14 @@ MODE="menu"
 declare -a REQUESTED=()
 declare -a SKIPPED=()
 
+# Capture whether the real process stdout is a terminal before command
+# substitution hides it; colour helpers run inside $(...), where [ -t 1 ] is
+# always false.
+EARNAPP_UI_STDOUT_TTY=0
+if [ -t 1 ]; then
+  EARNAPP_UI_STDOUT_TTY=1
+fi
+
 log() {
   local level=$1 color="" reset=""
   shift
@@ -1658,26 +1666,282 @@ menu_run() {
   return "$rc"
 }
 
+# --- Menu UI ---------------------------------------------------------------
+# The palette mirrors the income-manager: truecolor when the terminal
+# advertises it, bright ANSI otherwise. EARNAPP_UI_COLOR=always|never forces
+# the choice; auto keeps redirected output and logs free of escape sequences.
+
+ui_color_enabled() {
+  case "${EARNAPP_UI_COLOR:-auto}" in
+    always) return 0 ;;
+    never) return 1 ;;
+  esac
+  [ -z "${NO_COLOR:-}" ] || return 1
+  [ "${TERM:-}" != "dumb" ] || return 1
+  [ "${EARNAPP_UI_STDOUT_TTY:-0}" -eq 1 ]
+}
+
+ui_color() {
+  ui_color_enabled || return 0
+  case "${1:-}" in
+    red|green|blue|yellow|pink|grey|reset) ;;
+    *) return 0 ;;
+  esac
+  if [ "${COLORTERM:-}" = "truecolor" ] || [ "${COLORTERM:-}" = "24bit" ]; then
+    case "$1" in
+      red) printf '\033[1;38;2;255;105;135m' ;;
+      green) printf '\033[1;38;2;120;255;180m' ;;
+      blue) printf '\033[1;38;2;150;240;255m' ;;
+      yellow) printf '\033[1;38;2;255;190;80m' ;;
+      pink) printf '\033[1;38;2;255;121;198m' ;;
+      grey) printf '\033[38;2;50;50;50m' ;;
+      reset) printf '\033[0m' ;;
+    esac
+    return 0
+  fi
+  case "$1" in
+    red) printf '\033[1;91m' ;;
+    green) printf '\033[1;92m' ;;
+    blue) printf '\033[1;96m' ;;
+    yellow) printf '\033[1;93m' ;;
+    pink) printf '\033[1;95m' ;;
+    grey) printf '\033[90m' ;;
+    reset) printf '\033[0m' ;;
+  esac
+}
+
+ui_paint() {
+  local color=$1
+  shift
+  printf '%s%s%s' "$(ui_color "$color")" "$*" "$(ui_color reset)"
+}
+
+ui_rule() {
+  printf '%.0s-' {1..42}
+}
+
+# Clear only the visible screen. ESC[3J, which erases scrollback, is
+# deliberately absent so earlier output stays in terminal history.
+menu_clear_sequence() {
+  printf '\033[H\033[2J'
+}
+
+clear_screen() {
+  [ "$DRY_RUN" -eq 0 ] || return 0
+  [ "${EARNAPP_UI_STDOUT_TTY:-0}" -eq 1 ] || return 0
+  menu_clear_sequence 2>/dev/null || true
+}
+
+ui_hostname() {
+  local name=""
+  if command -v getprop >/dev/null 2>&1; then
+    name=$(getprop ro.product.model 2>/dev/null)
+  fi
+  if [ -z "$name" ]; then
+    name=$(uname -n 2>/dev/null)
+  fi
+  [ -n "$name" ] || name=unknown
+  printf '%s\n' "$name"
+}
+
+ui_device_model() {
+  local model=""
+  if command -v getprop >/dev/null 2>&1; then
+    model=$(getprop ro.product.model 2>/dev/null)
+  fi
+  if [ -z "$model" ]; then
+    model=$(uname -n 2>/dev/null)
+  fi
+  [ -n "$model" ] || model=termux
+  printf '%s\n' "$model"
+}
+
+ui_platform() {
+  local version=""
+  if command -v getprop >/dev/null 2>&1; then
+    version=$(getprop ro.build.version.release 2>/dev/null)
+  fi
+  if [ -n "$version" ]; then
+    printf 'Android %s / Termux\n' "$version"
+  elif is_termux 2>/dev/null; then
+    printf 'Termux\n'
+  else
+    printf 'unknown\n'
+  fi
+}
+
+ui_arch() {
+  local arch="" machine=""
+  if command -v dpkg >/dev/null 2>&1; then
+    arch=$(dpkg --print-architecture 2>/dev/null)
+  fi
+  machine=$(uname -m 2>/dev/null)
+  [ -n "$arch" ] || arch=$machine
+  case "$machine" in
+    armv6l|armv6) arch=armv6l ;;
+  esac
+  case "$arch" in
+    arm64|aarch64) arch=aarch64 ;;
+    arm|armv7l|armv8l|armhf) arch=armv7l ;;
+    armv6l|armv6) arch=armv6l ;;
+    x86_64|amd64) arch=x86_64 ;;
+    i386|i686) arch=x86 ;;
+    *) [ -n "$arch" ] || arch=unknown ;;
+  esac
+  printf '%s\n' "$arch"
+}
+
+ui_arch_label() {
+  case "${1:-$(ui_arch)}" in
+    aarch64) printf 'arm64\n' ;;
+    armv7l) printf 'armv7\n' ;;
+    armv6l) printf 'armv6\n' ;;
+    x86_64) printf 'amd64\n' ;;
+    *) printf 'unknown\n' ;;
+  esac
+}
+
+# Android cpusets can restrict a Termux process to a subset of CPUs, so
+# plain `nproc` reports the affinity count rather than the device's total.
+# Prefer the total CPU count, falling back to the kernel's CPU range.
+ui_cpu_possible() {
+  local sysfs="${EARNAPP_CPU_SYSFS:-/sys/devices/system/cpu}" range=""
+  [ -r "$sysfs/possible" ] || return 1
+  range=$(cat "$sysfs/possible" 2>/dev/null) || return 1
+  awk -v list="$range" 'BEGIN {
+    n = split(list, parts, ",")
+    total = 0
+    for (i = 1; i <= n; i++) {
+      if (parts[i] ~ /^[0-9]+-[0-9]+$/) {
+        split(parts[i], bounds, "-")
+        total += bounds[2] - bounds[1] + 1
+      } else if (parts[i] ~ /^[0-9]+$/) {
+        total += 1
+      } else {
+        exit 1
+      }
+    }
+    if (total > 0) print total
+  }'
+}
+
+ui_cpu_cores() {
+  local cores=""
+  if command -v nproc >/dev/null 2>&1; then
+    cores=$(nproc --all 2>/dev/null)
+  fi
+  case "$cores" in ''|*[!0-9]*) cores="" ;; esac
+  if [ -z "$cores" ]; then
+    cores=$(ui_cpu_possible 2>/dev/null)
+  fi
+  case "$cores" in ''|*[!0-9]*) cores="" ;; esac
+  if [ -z "$cores" ] && command -v getconf >/dev/null 2>&1; then
+    cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null)
+  fi
+  case "$cores" in ''|*[!0-9]*) cores="" ;; esac
+  if [ -z "$cores" ] && command -v nproc >/dev/null 2>&1; then
+    cores=$(nproc 2>/dev/null)
+  fi
+  case "$cores" in ''|*[!0-9]*) cores="" ;; esac
+  [ -n "$cores" ] || cores=unknown
+  printf '%s\n' "$cores"
+}
+
+ui_meminfo_file() {
+  printf '%s\n' "${EARNAPP_MEMINFO_FILE:-/proc/meminfo}"
+}
+
+ui_mem_total() {
+  local kb="" file formatted=unknown
+  file=$(ui_meminfo_file)
+  if [ -r "$file" ]; then
+    kb=$(awk '/^MemTotal:/ {print $2; exit}' "$file" 2>/dev/null)
+  fi
+  if [ -n "$kb" ]; then
+    formatted=$(awk -v kb="$kb" 'BEGIN { printf "%.1f GiB\n", kb / 1024 / 1024 }')
+  fi
+  printf '%s\n' "$formatted"
+}
+
+ui_mem_available() {
+  local kb="" file formatted=unknown
+  file=$(ui_meminfo_file)
+  if [ -r "$file" ]; then
+    kb=$(awk '/^MemAvailable:/ {print $2; exit}' "$file" 2>/dev/null)
+    if [ -z "$kb" ]; then
+      kb=$(awk '/^MemFree:/ {print $2; exit}' "$file" 2>/dev/null)
+    fi
+  fi
+  if [ -n "$kb" ]; then
+    formatted=$(awk -v kb="$kb" 'BEGIN { printf "%.1f GiB\n", kb / 1024 / 1024 }')
+  fi
+  printf '%s\n' "$formatted"
+}
+
+ui_storage_total() {
+  local kb=""
+  kb=$(df -Pk "${PREFIX:-/}" 2>/dev/null | awk 'NR == 2 {print $2; exit}')
+  if [ -n "$kb" ]; then
+    awk -v kb="$kb" 'BEGIN { printf "%.0f GiB\n", kb / 1024 / 1024 }'
+  else
+    printf 'unknown\n'
+  fi
+}
+
+ui_storage_free() {
+  local kb=""
+  kb=$(df -Pk "${PREFIX:-/}" 2>/dev/null | awk 'NR == 2 {print $4; exit}')
+  if [ -n "$kb" ]; then
+    awk -v kb="$kb" 'BEGIN { printf "%.0f GiB\n", kb / 1024 / 1024 }'
+  else
+    printf 'unknown\n'
+  fi
+}
+
+print_menu_header() {
+  local hostname_display model arch label
+  printf '%s\n' "Termux EarnApp Setup"
+  printf '%s%s%s\n' "$(ui_color green)" "$(ui_rule)" "$(ui_color reset)"
+  hostname_display=$(ui_hostname)
+  model=$(ui_device_model)
+  if [ -n "$model" ] && [ "$hostname_display" != "$model" ]; then
+    hostname_display="$hostname_display ($model)"
+  fi
+  arch=$(ui_arch)
+  label=$(ui_arch_label "$arch")
+  printf 'Hostname:         %s\n' "$hostname_display"
+  printf 'Platform:         %s\n' "$(ui_platform)"
+  printf 'Architecture:     %s (%s)\n' "$arch" "$label"
+  printf '\n'
+  printf 'CPU Cores:        %s\n' "$(ui_paint yellow "$(ui_cpu_cores)")"
+  printf 'Total RAM:        %s\n' "$(ui_paint yellow "$(ui_mem_total)")"
+  printf 'Available RAM:    %s\n' "$(ui_paint yellow "$(ui_mem_available)")"
+  printf 'Total Storage:    %s\n' "$(ui_paint yellow "$(ui_storage_total)")"
+  printf 'Free Storage:     %s\n' "$(ui_paint yellow "$(ui_storage_free)")"
+  printf 'Local IP:         %s\n' "$(ui_paint yellow "$(local_ipv4)")"
+  printf '%s%s%s\n' "$(ui_color green)" "$(ui_rule)" "$(ui_color reset)"
+  printf '\n'
+}
+
 menu() {
   local opt rc
   if ! is_termux; then
     die "This script must run inside Termux"
   fi
   while :; do
-    printf '\nEarnApp Termux Setup\n'
-    printf 'Architecture: %s   User: %s\n' "$(detect_arch)" "$(ssh_target)"
-    printf '%s\n' '-------------------------------------------'
-    printf ' 1) Base system update/upgrade\n'
-    printf ' 2) Termux:Boot + termux-services\n'
-    printf ' 3) OpenSSH (sshd service + password)\n'
-    printf ' 4) Cloudflared + service prerequisites\n'
-    printf ' 5) udocker (install + verify)\n'
-    printf ' 6) EarnApp full bring-up (includes 1, 2, 5)\n'
-    printf ' 7) speedtest-go (install CLI)\n'
-    printf ' 8) Auto-recovery job (termux-job-scheduler)\n'
-    printf ' 9) Everything (1-8)\n'
-    printf ' 0) Quit\n'
-    printf 'Select an option [0-9]: '
+    clear_screen
+    print_menu_header
+    printf '1. Update / upgrade + APT hooks\n'
+    printf '2. Termux services + boot\n'
+    printf '3. OpenSSH server\n'
+    printf '4. Cloudflared\n'
+    printf '5. udocker\n'
+    printf '6. EarnApp install / repair (1, 2, 5)\n'
+    printf '7. speedtest-go cli\n'
+    printf '8. Scheduled recovery job\n'
+    printf '9. Install / repair all (1-8)\n'
+    printf '0. Quit\n'
+    printf '\nSelect an option (0-9): '
     if ! read -r opt; then
       log WARN "No input (EOF); exiting"
       return 0
