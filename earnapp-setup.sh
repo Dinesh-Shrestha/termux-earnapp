@@ -1015,14 +1015,29 @@ ssh_target() {
   printf '%s@%s\n' "$(whoami 2>/dev/null)" "$(local_ipv4)"
 }
 
+sshd_set_password() {
+  local attempt=1 max_attempts=3
+  while [ "$attempt" -le "$max_attempts" ]; do
+    log INFO "Setting a new SSH password (passwd)"
+    if step passwd; then
+      return 0
+    fi
+    log WARN "SSH password was not set (the entries may not have matched)"
+    if [ "$attempt" -ge "$max_attempts" ] || ! ask_yn "Try setting the SSH password again?" y; then
+      log WARN "SSH password not set; run 'passwd' later to enable SSH login"
+      return 1
+    fi
+    attempt=$((attempt + 1))
+  done
+}
+
 setup_sshd() {
   log INFO "SSH: ensuring openssh and a supervised sshd service"
   ensure_pkg sshd openssh
   ensure_service sshd
   if [ "$DRY_RUN" -eq 0 ] && [ "$FLAG_YES" -eq 0 ] && [ -t 0 ]; then
     if [ "$SERVICE_JUST_STARTED" -eq 1 ]; then
-      log INFO "Setting a new SSH password (passwd)"
-      step passwd
+      sshd_set_password || :
     else
       log INFO "SSH password unchanged"
     fi

@@ -2249,6 +2249,78 @@ rm -rf "$MOCKDIR_SSHINFO" "$_wd_ssh_prefix"
 check "sshd prints a copyable connection command" "$out" \
   "SSH command: ssh -p 2222 tester@192.168.1.42" "$rc"
 
+# Interactive password setup: drive setup_sshd under a PTY with fake commands
+# so a failed passwd (e.g. mismatched confirmation) can be retried or skipped.
+_wd_sshd_pw_fixture() {
+  local dir=$1 failure_mode=$2
+  mkdir -p "$dir/bin" "$dir/home" "$dir/prefix/var/service/sshd/supervise"
+  : > "$dir/prefix/var/service/sshd/supervise/ok"
+  cat > "$dir/bin/passwd" <<SH
+#!/usr/bin/env bash
+count=\$(cat "$dir/passwd-count" 2>/dev/null || printf '0')
+count=\$((count + 1))
+printf '%s\n' "\$count" > "$dir/passwd-count"
+if [ "$failure_mode" = "first" ] && [ "\$count" -eq 1 ] || [ "$failure_mode" = "always" ]; then
+  printf 'Sorry, passwords do not match\n' >&2
+  exit 1
+fi
+exit 0
+SH
+  cat > "$dir/bin/sv" <<'SH'
+#!/usr/bin/env bash
+if [ -f "$SV_TEST_RUNNING" ]; then
+  printf 'run: %s: (pid 1234) 5s\n' "$2"
+else
+  printf 'down: %s: 1s, normally down\n' "$2"
+fi
+SH
+  cat > "$dir/bin/sv-enable" <<'SH'
+#!/usr/bin/env bash
+: > "$SV_TEST_RUNNING"
+exit 0
+SH
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$dir/bin/sshd"
+  chmod +x "$dir/bin/passwd" "$dir/bin/sv" "$dir/bin/sv-enable" "$dir/bin/sshd"
+  cat > "$dir/run.sh" <<SH
+#!/usr/bin/env bash
+source "$SCRIPT_DIR/../earnapp-setup.sh"
+EARNAPP_UI_COLOR=never
+DRY_RUN=0
+FLAG_YES=0
+PREFIX="$dir/prefix"
+HOME="$dir/home"
+SV_TEST_RUNNING="$dir/running"
+export SV_TEST_RUNNING
+PATH="$dir/bin:/usr/bin:/bin"
+setup_sshd
+SH
+  chmod +x "$dir/run.sh"
+}
+
+_wd_sshd_pw_dir="$(mktemp -d)"
+_wd_sshd_pw_fixture "$_wd_sshd_pw_dir" first
+out=$(printf 'y\n' | script -q -c "$_wd_sshd_pw_dir/run.sh" /dev/null 2>&1 | tr -d '\r'); rc=$?
+check_eq "sshd password retry count" "2" "$(cat "$_wd_sshd_pw_dir/passwd-count" 2>/dev/null)"
+check "sshd offers to retry after a failed password" "$out" "Try setting the SSH password again?" "$rc"
+check "sshd finishes after a successful password retry" "$out" "SSH command: ssh -p 8022" "$rc"
+rm -rf "$_wd_sshd_pw_dir"
+
+_wd_sshd_pw_dir="$(mktemp -d)"
+_wd_sshd_pw_fixture "$_wd_sshd_pw_dir" first
+out=$(printf 'n\n' | script -q -c "$_wd_sshd_pw_dir/run.sh" /dev/null 2>&1 | tr -d '\r'); rc=$?
+check_eq "sshd skips password when retry declined" "1" "$(cat "$_wd_sshd_pw_dir/passwd-count" 2>/dev/null)"
+check "sshd warns how to set the password later when skipped" "$out" "run 'passwd' later" "$rc"
+check "sshd finishes when password setup is declined" "$out" "SSH command: ssh -p 8022" "$rc"
+rm -rf "$_wd_sshd_pw_dir"
+
+_wd_sshd_pw_dir="$(mktemp -d)"
+_wd_sshd_pw_fixture "$_wd_sshd_pw_dir" always
+out=$(printf 'y\ny\ny\ny\ny\ny\ny\ny\n' | script -q -c "$_wd_sshd_pw_dir/run.sh" /dev/null 2>&1 | tr -d '\r'); rc=$?
+check_eq "sshd caps password retries" "3" "$(cat "$_wd_sshd_pw_dir/passwd-count" 2>/dev/null)"
+check "sshd warns how to set the password later after retry cap" "$out" "run 'passwd' later" "$rc"
+check "sshd finishes after capped password retries" "$out" "SSH command: ssh -p 8022" "$rc"
+rm -rf "$_wd_sshd_pw_dir"
+
 reset_state
 DRY_RUN=1
 _wd_home2="$(mktemp -d)"
